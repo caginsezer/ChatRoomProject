@@ -1,0 +1,184 @@
+import socket
+import threading
+import tkinter as tk
+from tkinter import messagebox, scrolledtext, filedialog
+import time
+import os 
+
+HOST = '127.0.0.1' 
+PORT = 12348
+client_socket = None
+   
+selected_theme = "Beyaz"
+global_username = ""
+
+def send_fixed(sock, text, length):
+    data = text.encode('utf-8')
+    if len(data) > length:
+        data = data[:length]
+    else:
+        data += b' ' * (length - len(data))
+    sock.sendall(data)
+
+def log_message_locally(msg):
+    with open("client_log.txt", "a", encoding="utf-8") as f:
+        f.write(msg + "\n")
+
+def receive_messages(text_area, username):
+    while True:
+        try:
+            message = client_socket.recv(1024).decode('utf-8')
+            if not message:
+                break
+
+            log_message_locally(message)
+            text_area.config(state=tk.NORMAL)
+
+            if "[ADMIN]:" in message or "SİSTEM:" in message:
+                time_part, admin_content = message.split(":", 1)
+                text_area.insert(tk.END, time_part + ":", "admin")
+                text_area.insert(tk.END, admin_content.strip() + "\n", "admin")
+            elif f"][{username}]" in message or f"[{username}]:" in message:
+                text_area.insert(tk.END, message + "\n", "me")
+            else:
+                text_area.insert(tk.END, message + "\n", "other")
+
+            os.system("say dinggggggggg")
+
+            text_area.yview(tk.END)
+            text_area.config(state=tk.DISABLED)
+        except:
+            break
+
+def send_message(entry):
+    msg = entry.get()
+    entry.delete(0, tk.END)
+    if msg:
+        try:
+            client_socket.sendall(msg.encode('utf-8'))
+        except:
+            messagebox.showerror("Hata", "Sunucuya bağlanırken hata oluştu.")
+
+def send_image():
+    file_path = filedialog.askopenfilename(filetypes=[("JPEG files", "*.jpg;*.jpeg"), ("PNG files", "*.png"), ("All files", "*.*")])
+    if not file_path:
+        return
+    filesize = os.path.getsize(file_path)
+    if filesize > 10 * 1024 * 1024:
+        messagebox.showerror("Hata", "Dosya boyutu 10MB'den büyük olamaz.")
+        return
+    try:
+        header = f"IMG:{filesize}"
+        client_socket.sendall(header.encode('utf-8'))
+        time.sleep(0.1)  
+        with open(file_path, "rb") as f:
+            while True:
+                bytes_read = f.read(1024)
+                if not bytes_read:
+                    break
+                client_socket.sendall(bytes_read)
+        messagebox.showinfo("Başarılı", "Resim gönderildi.")
+    except Exception as e:
+        messagebox.showerror("Hata", f"Resim gönderilemedi: {e}")
+
+def apply_theme(widget, entry, win, send_btn, image_btn, theme):
+    if theme == "Beyaz":
+        color_bg = "white"
+        color_fg = "black"
+    elif theme == "Mavi":
+        color_bg = "#e6f0ff"
+        color_fg = "black"
+    elif theme == "Gri":
+        color_bg = "#f0f0f0"
+        color_fg = "black"
+    else:
+        color_bg = "white"
+        color_fg = "black"
+    
+    widget.config(bg=color_bg, fg=color_fg, insertbackground=color_fg)
+    entry.config(bg=color_bg, fg=color_fg, insertbackground=color_fg)
+    win.configure(bg=color_bg)
+    send_btn.config(bg=color_bg, fg=color_fg)
+    image_btn.config(bg=color_bg, fg=color_fg)
+
+def start_chat(name, room, theme):
+    global client_socket, global_username
+    global_username = name
+    try:
+        client_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        client_socket.connect((HOST, PORT))
+
+        send_fixed(client_socket, room, 32)
+        send_fixed(client_socket, name, 32)
+
+    except:
+        messagebox.showerror("Bağlantı Hatası", "Sunucuya bağlanılamıyor.")
+        return
+
+    chat_win = tk.Toplevel()
+    chat_win.title(f"Sohbet Odası: {room}")
+    chat_win.geometry("600x450")
+    chat_win.configure(bg="white")
+
+    text_area = scrolledtext.ScrolledText(chat_win, state=tk.DISABLED, wrap=tk.WORD)
+    text_area.pack(padx=10, pady=10, fill=tk.BOTH, expand=True)
+
+    text_area.tag_config("admin", foreground="red", font=("Arial", 10))
+    text_area.tag_config("me", foreground="green", font=("Arial", 10))
+    text_area.tag_config("other", foreground="blue", font=("Arial", 10))
+
+    entry = tk.Entry(chat_win)
+    entry.pack(side=tk.LEFT, padx=(10, 0), pady=(0, 10), fill=tk.X, expand=True)
+    entry.focus()
+
+    send_btn = tk.Button(chat_win, text="Gönder", command=lambda: send_message(entry))
+    send_btn.pack(side=tk.LEFT, padx=(5, 0), pady=(0, 10))
+
+    image_btn = tk.Button(chat_win, text="Resim Gönder", command=send_image)
+    image_btn.pack(side=tk.LEFT, padx=(5, 10), pady=(0, 10))
+
+    apply_theme(text_area, entry, chat_win, send_btn, image_btn, theme)
+
+    entry.bind("<Return>", lambda e: send_message(entry))
+
+    threading.Thread(target=receive_messages, args=(text_area, name), daemon=True).start()
+
+def show_login_window():
+    global selected_theme
+
+    root = tk.Tk()
+    root.title("Giriş")
+    root.geometry("300x240")
+    root.configure(bg="white")
+
+    tk.Label(root, text="Kullanıcı Adı:", bg="white", fg="black").pack(pady=(10, 0))
+    name_entry = tk.Entry(root, bg="white", fg="black")
+    name_entry.pack()
+    name_entry.focus_set()
+
+    tk.Label(root, text="Oda Adı:", bg="white", fg="black").pack(pady=(10, 0))
+    room_entry = tk.Entry(root, bg="white", fg="black")
+    room_entry.pack()
+
+    tk.Label(root, text="Tema Seç:", bg="white", fg="black").pack(pady=(10, 0))
+    theme_var = tk.StringVar(value="Beyaz")
+    theme_menu = tk.OptionMenu(root, theme_var, "Beyaz", "Mavi", "Gri")
+    theme_menu.pack()
+
+    def on_submit():
+        nonlocal theme_var
+        name = name_entry.get().strip()
+        room = room_entry.get().strip()
+        if not name or not room:
+            messagebox.showwarning("Uyarı", "Kullanıcı adı ve oda boş olamaz.")
+            return
+        selected_theme = theme_var.get()
+        start_chat(name, room, selected_theme)
+
+    submit_btn = tk.Button(root, text="Giriş", command=on_submit)
+    submit_btn.pack(pady=10)
+
+    root.mainloop()
+
+if __name__ == "__main__":
+    show_login_window()
