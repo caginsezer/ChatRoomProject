@@ -1,0 +1,397 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <arpa/inet.h>
+#include <time.h>
+
+#define PORT        12348
+#define MAX_CLIENTS 10
+#define BUFFER_SIZE 1024
+#define ROOM_NAME_LEN 32
+#define NAME_LEN     32
+#define MAX_BLOCKS 10
+
+typedef struct {
+    int socket_fd;
+    char room[ROOM_NAME_LEN];
+    char name[NAME_LEN];
+    char blocked_names[MAX_BLOCKS][NAME_LEN];
+    int blocked_count;
+} Client;
+
+Client clients[MAX_CLIENTS];
+int client_count = 0;
+pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+void log_to_file(const char *message) {
+    FILE *fp = fopen("chat_log.txt", "a");
+    if (fp != NULL) {
+        fprintf(fp, "%s\n", message);
+        fclose(fp);
+    } else {
+        perror("Log dosyası açılamadı");
+    }
+}
+
+int is_blocked(int receiver_index, const char *sender_name) {
+    for (int i = 0; i < clients[receiver_index].blocked_count; i++) {
+        if (strcmp(clients[receiver_index].blocked_names[i], sender_name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void broadcast(const char *msg, int sender_fd, const char *room) {
+    pthread_mutex_lock(&clients_mutex);
+
+    char sender_name[NAME_LEN] = "";
+    for (int i = 0; i < client_count; i++) {
+        if (clients[i].socket_fd == sender_fd) {
+            strncpy(sender_name, clients[i].name, NAME_LEN);
+            break;
+        }
+    }
+
+    for (int i = 0; i < client_count; ++i) {
+        if (room == NULL || strcmp(clients[i].room, room) == 0) {
+            if (sender_fd != -1 && is_blocked(i, sender_name)) {
+                continue;
+            }
+            if (send(clients[i].socket_fd, msg, strlen(msg), 0) < 0) {
+                perror("send");
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&clients_mutex);
+}
+
+void broadcast_raw(const char *data, int data_len, int sender_fd, const char *room) {
+    pthread_mutex_lock(&clients_mutex);
+
+    char sender_name[NAME_LEN] = "";
+    for (int i = 0; i < client_count; i++) {
+        if (clients[i].socket_fd == sender_fd) {
+            strncpy(sender_name, clients[i].name, NAME_LEN);
+            break;
+        }
+    }
+
+    for (int i = 0; i < client_count; ++i) {
+        if (room == NULL || strcmp(clients[i].room, room) == 0) {
+            if (sender_fd != -1 && is_blocked(i, sender_name)) {
+                continue;
+            }
+            if (send(clients[i].socket_fd, data, data_len, 0) < 0) {
+                perror("send raw");
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&clients_mutex);
+}
+
+void get_current_time(char *buf, size_t size) {
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    strftime(buf, size, "%H:%M:%S", t);
+}
+
+void trim(char *str) {
+    int len = strlen(str);
+    while (len > 0 && (str[len - 1] == ' ' || str[len - 1] == '\n')) {
+        str[--len] = '\0';
+    }
+}
+
+int recv_all(int sockfd, char *buffer, int len) {
+    int total = 0;
+    int n;
+    while (total < len) {
+        n = recv(sockfd, buffer + total, len - total, 0);
+        if (n <= 0) return n;
+        total += n;
+    }
+    return total;
+}
+
+void *handle_client(void *arg) {
+    int client_fd = *((int *)arg);
+    free(arg);
+
+    char buffer[BUFFER_SIZE];
+    int bytes_read;
+    char room_name[ROOM_NAME_LEN] = {0};
+    char client_name[NAME_LEN] = {0};
+    char time_str[9];
+
+    if ((bytes_read = recv(client_fd, room_name, ROOM_NAME_LEN, 0)) <= 0) {
+        close(client_fd);
+        return NULL;
+    }
+    room_name[ROOM_NAME_LEN - 1] = '\0';
+    trim(room_name);
+
+    if ((bytes_read = recv(client_fd, client_name, NAME_LEN, 0)) <= 0) {
+        close(client_fd);
+        return NULL;
+    }
+    client_name[NAME_LEN - 1] = '\0';
+    trim(client_name);
+
+    printf("Yeni kullanıcı: %s | Oda: %s\n", client_name, room_name);
+
+    pthread_mutex_lock(&clients_mutex);
+    clients[client_count].socket_fd = client_fd;
+    strncpy(clients[client_count].room, room_name, ROOM_NAME_LEN);
+    strncpy(clients[client_count].name, client_name, NAME_LEN);
+    clients[client_count].blocked_count = 0;
+    client_count++;
+    pthread_mutex_unlock(&clients_mutex);
+
+    while (1) {
+ 
+        bytes_read = recv(client_fd, buffer, BUFFER_SIZE - 1, 0);
+        if (bytes_read <= 0) break;
+        buffer[bytes_read] = '\0';
+        trim(buffer);
+
+        if (strncmp(buffer, "/block ", 7) == 0) {
+            char target[NAME_LEN];
+            sscanf(buffer + 7, "%31s", target);
+
+            pthread_mutex_lock(&clients_mutex);
+            int blocker_idx = -1;
+            for (int i = 0; i < client_count; i++) {
+                if (clients[i].socket_fd == client_fd) {
+                    blocker_idx = i;
+                    break;
+                }
+            }
+
+            if (blocker_idx != -1 && clients[blocker_idx].blocked_count < MAX_BLOCKS) {
+                int already_blocked = 0;
+                for (int i = 0; i < clients[blocker_idx].blocked_count; i++) {
+                    if (strcmp(clients[blocker_idx].blocked_names[i], target) == 0) {
+                        already_blocked = 1;
+                        break;
+                    }
+                }
+
+                char notify_msg[BUFFER_SIZE];
+                if (!already_blocked) {
+                    strncpy(clients[blocker_idx].blocked_names[clients[blocker_idx].blocked_count], target, NAME_LEN);
+                    clients[blocker_idx].blocked_count++;
+                    snprintf(notify_msg, sizeof(notify_msg), "SİSTEM: %s kullanıcıyı engellediniz.\n", target);
+                } else {
+                    snprintf(notify_msg, sizeof(notify_msg), "SİSTEM: %s zaten engelli listesinde.\n", target);
+                }
+                send(client_fd, notify_msg, strlen(notify_msg), 0);
+            }
+            pthread_mutex_unlock(&clients_mutex);
+            continue;
+        }
+
+        if (strncmp(buffer, "/join ", 6) == 0) {
+            char new_room[ROOM_NAME_LEN];
+            sscanf(buffer + 6, "%31s", new_room);
+
+            pthread_mutex_lock(&clients_mutex);
+            for (int i = 0; i < client_count; ++i) {
+                if (clients[i].socket_fd == client_fd) {
+                    strncpy(clients[i].room, new_room, ROOM_NAME_LEN);
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&clients_mutex);
+
+            char notify[BUFFER_SIZE];
+            snprintf(notify, sizeof(notify), "SİSTEM: %s artık '%s' odasında.\n", client_name, new_room);
+            send(client_fd, notify, strlen(notify), 0);
+            printf("%s oda değiştirdi -> %s\n", client_name, new_room);
+            continue;
+        }
+
+        if (strncmp(buffer, "IMG:", 4) == 0) {
+
+            long img_size = atol(buffer + 4);
+            if (img_size <= 0 || img_size > 10 * 1024 * 1024) { 
+                char *err_msg = "SİSTEM: Geçersiz resim boyutu veya çok büyük.\n";
+                send(client_fd, err_msg, strlen(err_msg), 0);
+                continue;
+            }
+
+            
+            static int img_counter = 1;
+            char filename[64];
+            snprintf(filename, sizeof(filename), "client_images/image_%d.jpg", img_counter++);
+
+            
+            system("mkdir -p client_images");
+
+            FILE *fp = fopen(filename, "wb");
+            if (!fp) {
+                char *err_msg = "SİSTEM: Resim kaydedilemedi.\n";
+                send(client_fd, err_msg, strlen(err_msg), 0);
+                continue;
+            }
+
+            char *img_buffer = malloc(img_size);
+            if (!img_buffer) {
+                fclose(fp);
+                char *err_msg = "SİSTEM: Bellek hatası.\n";
+                send(client_fd, err_msg, strlen(err_msg), 0);
+                continue;
+            }
+
+            int total_received = 0;
+            while (total_received < img_size) {
+                int chunk_size = BUFFER_SIZE;
+                if (img_size - total_received < BUFFER_SIZE)
+                    chunk_size = img_size - total_received;
+
+                int r = recv_all(client_fd, img_buffer + total_received, chunk_size);
+                if (r <= 0) break;
+                total_received += r;
+            }
+
+            fwrite(img_buffer, 1, img_size, fp);
+            fclose(fp);
+            free(img_buffer);
+
+            char notify[BUFFER_SIZE];
+            snprintf(notify, sizeof(notify), "SİSTEM: %s bir resim gönderdi: %s\n", client_name, filename);
+            broadcast(notify, client_fd, NULL);
+
+            printf("Resim kaydedildi: %s\n", filename);
+            continue;
+        }
+
+        char current_room[ROOM_NAME_LEN] = {0};
+        pthread_mutex_lock(&clients_mutex);
+        for (int i = 0; i < client_count; ++i) {
+            if (clients[i].socket_fd == client_fd) {
+                strncpy(current_room, clients[i].room, ROOM_NAME_LEN);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&clients_mutex);
+
+        get_current_time(time_str, sizeof(time_str));
+        printf("[%s | %s | %s]: %s\n", time_str, client_name, current_room, buffer);
+
+        char msg_to_send[BUFFER_SIZE + NAME_LEN + 20];
+        snprintf(msg_to_send, sizeof(msg_to_send), "[%s][%s]: %s", time_str, client_name, buffer);
+
+        broadcast(msg_to_send, client_fd, current_room);
+        log_to_file(msg_to_send);
+    }
+
+    pthread_mutex_lock(&clients_mutex);
+    for (int i = 0; i < client_count; ++i) {
+        if (clients[i].socket_fd == client_fd) {
+            clients[i] = clients[client_count - 1];
+            client_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&clients_mutex);
+
+    close(client_fd);
+    printf("Kullanıcı ayrıldı: %s\n", client_name);
+    return NULL;
+}
+
+void *admin_console(void *arg) {
+    char admin_msg[BUFFER_SIZE];
+    char time_str[9];
+
+    while (1) {
+        if (fgets(admin_msg, sizeof(admin_msg), stdin) != NULL) {
+            trim(admin_msg);
+            if (strlen(admin_msg) == 0) continue;
+
+            get_current_time(time_str, sizeof(time_str));
+
+            char formatted[BUFFER_SIZE + 50];
+            snprintf(formatted, sizeof(formatted), "[%s][ADMIN]: %s", time_str, admin_msg);
+
+            printf("ADMIN MESAJI: %s\n", formatted);
+            broadcast(formatted, -1, NULL);  
+            log_to_file(formatted);
+        }
+    }
+    return NULL;
+}
+
+int main() {
+    int server_fd, *new_sock;
+    struct sockaddr_in server_addr, client_addr;
+    socklen_t addr_len = sizeof(client_addr);
+    pthread_t tid, admin_tid;
+
+    if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
+        perror("socket");
+        exit(EXIT_FAILURE);
+    }
+
+    int opt = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_addr.s_addr = INADDR_ANY;
+    server_addr.sin_port = htons(PORT);
+
+    if (bind(server_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+        perror("bind");
+        close(server_fd);
+        exit(EXIT_FAILURE);
+    }
+
+    if (listen(server_fd, MAX_CLIENTS) < 0) {
+        perror("listen");
+        close(server_fd);
+        exit(EXIT_FAILURE);
+    }
+
+    printf("Chat server %d portunda dinliyor...\n", PORT);
+
+    pthread_create(&admin_tid, NULL, admin_console, NULL);
+    pthread_detach(admin_tid);
+
+    while (1) {
+        new_sock = malloc(sizeof(int));
+        if (!new_sock) {
+            perror("malloc");
+            continue;
+        }
+
+        *new_sock = accept(server_fd, (struct sockaddr *)&client_addr, &addr_len);
+        if (*new_sock < 0) {
+            perror("accept");
+            free(new_sock);
+            continue;
+        }
+
+        if (client_count == MAX_CLIENTS) {
+            printf("Maksimum client sayısı aşıldı.\n");
+            close(*new_sock);
+            free(new_sock);
+            continue;
+        }
+
+        if (pthread_create(&tid, NULL, handle_client, new_sock) != 0) {
+            perror("pthread_create");
+            close(*new_sock);
+            free(new_sock);
+        } else {
+            pthread_detach(tid);
+        }
+    }
+
+    close(server_fd);
+    return 0;
+}
